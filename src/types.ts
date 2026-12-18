@@ -70,9 +70,26 @@ export type Selection =
   | { kind: 'outlet'; id: string }
   | null;
 
+/** Сохранённая точка обзора: где стоять и куда смотреть (для прогулки и панорамы на телефоне) */
+export interface Viewpoint {
+  id: string;
+  name: string;
+  /** см от левого края комнаты */
+  x: number;
+  /** см от северного края комнаты */
+  z: number;
+  /** поворот головы, радианы: 0 — на юг, +π/2 — на запад, −π/2 — на восток */
+  yaw: number;
+  /** наклон головы, радианы: + — вверх */
+  pitch: number;
+  /** высота глаз от пола, см */
+  eyeCm: number;
+}
+
 export interface PlannerData {
   room: Room;
   objects: RoomObject[];
   openings: Opening[];
   outlets: Outlet[];
+  viewpoints: Viewpoint[];
 }

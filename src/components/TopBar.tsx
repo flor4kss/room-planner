@@ -1,10 +1,12 @@
 import { useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import { usePlanner } from '../store';
 import type { PlannerData } from '../types';
+import { getPlannerData, usePlanner } from '../store';
 import { normalizeData } from '../defaults';
+import { buildPlanFile } from '../share';
 import { NumInput, RangeSlider } from './inputs';
 import { plannerRenderer } from './Scene3D';
+import { ShareModal } from './ShareModal';
 
 function download(filename: string, data: Blob | string, type = 'application/octet-stream') {
   const url = URL.createObjectURL(typeof data === 'string' ? new Blob([data], { type }) : data);
@@ -23,6 +25,7 @@ export function TopBar() {
   const replaceAll = usePlanner((s) => s.replaceAll);
   const resetAll = usePlanner((s) => s.resetAll);
   const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const msgTimer = useRef<number | null>(null);
 
@@ -33,9 +36,8 @@ export function TopBar() {
   };
 
   const onExport = () => {
-    const st = usePlanner.getState();
-    const data: PlannerData = { room: st.room, objects: st.objects, openings: st.openings, outlets: st.outlets };
-    download('room-plan.json', JSON.stringify({ app: 'room-planner', version: 1, ...data }, null, 2), 'application/json');
+    const data = buildPlanFile(getPlannerData());
+    download('room-plan.json', JSON.stringify(data, null, 2), 'application/json');
     flash('Файл room-plan.json сохранён');
   };
 
@@ -51,7 +53,10 @@ export function TopBar() {
       }
       const norm = normalizeData(parsed);
       replaceAll(norm);
-      flash(`Загружено: объектов — ${norm.objects.length}, проёмов — ${norm.openings.length}, розеток — ${norm.outlets.length}`);
+      flash(
+        `Загружено: объектов — ${norm.objects.length}, проёмов — ${norm.openings.length}, розеток — ${norm.outlets.length}` +
+          (norm.viewpoints.length ? `, точек обзора — ${norm.viewpoints.length}` : ''),
+      );
     } catch (err) {
       flash(`Не удалось загрузить файл: ${err instanceof Error ? err.message : 'ошибка чтения'}`, true);
     }
@@ -80,6 +85,7 @@ export function TopBar() {
   };
 
   return (
+    <>
     <header className="topbar">
       <div className="brand">
         <span className="brand-mark" aria-hidden>
@@ -140,6 +146,9 @@ export function TopBar() {
 
       <div className="top-actions">
         {msg && <span className={`top-msg ${msg.error ? 'error' : ''}`}>{msg.text}</span>}
+        <button type="button" className="btn btn-sm btn-share" onClick={() => setShareOpen(true)} title="Ссылка с планом и QR-код для телефона">
+          Поделиться
+        </button>
         <button type="button" className="btn btn-sm" onClick={onScreenshot} title="Сохранить снимок 3D-вида в PNG">
           Снимок 3D
         </button>
@@ -155,5 +164,7 @@ export function TopBar() {
         <input ref={fileRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={onImportFile} />
       </div>
     </header>
+    {shareOpen && <ShareModal onClose={() => setShareOpen(false)} />}
+    </>
   );
 }

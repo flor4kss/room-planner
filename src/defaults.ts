@@ -1,4 +1,4 @@
-import type { DoorSwing, Opening, Outlet, Room, RoomObject, WallId, ZoneSpec } from './types';
+import type { DoorSwing, Opening, Outlet, Room, RoomObject, Viewpoint, WallId, ZoneSpec } from './types';
 
 export const WALL_THICKNESS = 10; // см, для отрисовки
 export const DEFAULT_ROOM: Room = { width: 400, depth: 350, height: 270 };
@@ -204,7 +204,8 @@ export function normalizeData(data: {
   objects?: Partial<RoomObject>[];
   openings?: Partial<Opening>[];
   outlets?: Partial<Outlet>[];
-}): { room: Room; objects: RoomObject[]; openings: Opening[]; outlets: Outlet[] } {
+  viewpoints?: Partial<Viewpoint>[];
+}): { room: Room; objects: RoomObject[]; openings: Opening[]; outlets: Outlet[]; viewpoints: Viewpoint[] } {
   const r = data.room ?? {};
   const room: Room = {
     width: clamp(Number.isFinite(r.width) ? Number(r.width) : DEFAULT_ROOM.width, 50, 3000),
@@ -267,7 +268,18 @@ export function normalizeData(data: {
       const wall: WallId = o.wall === 'south' || o.wall === 'west' || o.wall === 'east' ? o.wall : 'north';
       return fitOutlet({ id: o.id as string, wall, offset: numOr(o.offset, 0), height: numOr(o.height, 30) }, room);
     });
-  return { room, objects, openings, outlets };
+  const viewpoints: Viewpoint[] = (Array.isArray(data.viewpoints) ? data.viewpoints : [])
+    .filter((v) => v && typeof v.id === 'string')
+    .map((v) => ({
+      id: v.id as string,
+      name: typeof v.name === 'string' && v.name.trim() ? v.name.trim().slice(0, 40) : 'Точка обзора',
+      x: clamp(numOr(v.x, room.width / 2), 0, room.width),
+      z: clamp(numOr(v.z, room.depth / 2), 0, room.depth),
+      yaw: clamp(numOr(v.yaw, 0), -Math.PI * 4, Math.PI * 4),
+      pitch: clamp(numOr(v.pitch, 0), -1.2, 1.2),
+      eyeCm: clamp(numOr(v.eyeCm, 160), 100, 240),
+    }));
+  return { room, objects, openings, outlets, viewpoints };
 }
 
 function numOr(v: unknown, fallback: number): number {

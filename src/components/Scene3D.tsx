@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MutableRefObject } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Html, Line, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { usePlanner } from '../store';
 import type { Analysis } from '../analysis';
-import type { Opening, Room, RoomObject, WallId } from '../types';
-import { clamp } from '../defaults';
+import type { Opening, Room, RoomObject, Viewpoint, WallId } from '../types';
+import { clamp, uid } from '../defaults';
 import { doorZoneInfo, outletPoint, powerPoint, wallFrame, wallPoint, zonePolygon, type Pt } from '../geometry';
 import { NumInput, RangeSlider } from './inputs';
 
@@ -233,8 +234,24 @@ function forwardClearance(
   return d;
 }
 
+export interface WalkPose {
+  x: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+}
+
+/** Поза камеры в режиме панорамы (телефон): точка в комнате и высота глаз */
+export interface PanoramaPose {
+  x: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  eyeCm: number;
+}
+
 /** Старт прогулки: у двери (чуть внутри комнаты), лицом в комнату; иначе — ближайшее к центру свободное место */
-function findWalkStart(room: Room, openings: Opening[], objects: RoomObject[]): { x: number; z: number; yaw: number } {
+export function findWalkStart(room: Room, openings: Opening[], objects: RoomObject[]): { x: number; z: number; yaw: number } {
   const yawFor: Record<WallId, number> = { south: 0, north: Math.PI, west: -Math.PI / 2, east: Math.PI / 2 };
   const W = room.width;
   const D = room.depth;
@@ -276,7 +293,17 @@ function findWalkStart(room: Room, openings: Opening[], objects: RoomObject[]): 
  * Камера от первого лица: WASD/стрелки — идти, мышь (зажать и вести) — поворот головы,
  * ← → — повернуться, Shift — быстрее. Сквозь стены и мебель пройти нельзя.
  */
-function WalkControls({ heightCm, fovH, onExit }: { heightCm: number; fovH: number; onExit: () => void }) {
+function WalkControls({
+  heightCm,
+  fovH,
+  onExit,
+  poseRef,
+}: {
+  heightCm: number;
+  fovH: number;
+  onExit: () => void;
+  poseRef: MutableRefObject<WalkPose | null>;
+}) {
   const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
   const gl = useThree((s) => s.gl);
   const room = usePlanner((s) => s.room);
@@ -296,7 +323,6 @@ function WalkControls({ heightCm, fovH, onExit }: { heightCm: number; fovH: numb
   const latest = useRef({ room, objects });
   latest.current = { room, objects };
 
-  const poseRef = useRef<{ x: number; z: number; yaw: number; pitch: number } | null>(null);
   if (!poseRef.current) {
     poseRef.current = { ...findWalkStart(room, openings, objects), pitch: 0 };
   }
@@ -432,6 +458,167 @@ function WalkControls({ heightCm, fovH, onExit }: { heightCm: number; fovH: numb
   return null;
 }
 
+// ---------- панорама на телефоне (гироскоп + свайп) ----------
+
+const _devEuler = new THREE.Euler();
+const _devZ = new THREE.Vector3(0, 0, 1);
+const _devX = new THREE.Vector3(1, 0, 0);
+const _devY = new THREE.Vector3(0, 1, 0);
+const _devQ1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2); // наклон −90° вокруг X: камера смотрит из «спины» телефона
+const _devQ0 = new THREE.Quaternion();
+
+/** Ориентация телефона из alpha/beta/gamma + угол поворота экрана -> кватернион камеры (Y — вверх) */
+function deviceQuaternion(alpha: number, beta: number, gamma: number, orientDeg: number, out: THREE.Quaternion): THREE.Quaternion {
+  const d = THREE.MathUtils.degToRad;
+  _devEuler.set(d(beta), d(alpha), -d(gamma), 'YXZ');
+  out.setFromEuler(_devEuler);
+  out.multiply(_devQ1);
+  out.multiply(_devQ0.setFromAxisAngle(_devZ, -d(orientDeg)));
+  return out;
+}
+
+function screenAngle(): number {
+  const a = typeof screen !== 'undefined' && screen.orientation ? screen.orientation.angle : 0;
+  return Number.isFinite(a) ? a : 0;
+}
+
+/**
+ * Камера панорамы: стоит в точке обзора, смотрит туда, куда повёрнут телефон (гироскоп),
+ * плюс можно крутить пальцем/мышью (свайп). «Центрировать» привязывает текущее положение телефона
+ * к текущему направлению взгляда (убирает уплывание гироскопа).
+ */
+function PanoramaControls({
+  pose,
+  fovH,
+  onGyro,
+  recenterRef,
+}: {
+  pose: PanoramaPose;
+  fovH: number;
+  onGyro?: (state: 'active' | 'unavailable') => void;
+  recenterRef?: MutableRefObject<(() => void) | null>;
+}) {
+  const gl = useThree((s) => s.gl);
+
+  const camQuat = useRef<THREE.Quaternion | null>(null);
+  if (!camQuat.current) {
+    camQuat.current = new THREE.Quaternion().setFromEuler(new THREE.Euler(pose.pitch, pose.yaw, 0, 'YXZ'));
+  }
+  const lastDeviceQ = useRef<THREE.Quaternion | null>(null);
+  const gyroBase = useRef<{ refQ: THREE.Quaternion; camQ: THREE.Quaternion } | null>(null);
+
+  // новая точка обзора — встаём в неё и смотрим в сохранённую сторону
+  useEffect(() => {
+    camQuat.current!.setFromEuler(new THREE.Euler(pose.pitch, pose.yaw, 0, 'YXZ'));
+    gyroBase.current = null;
+  }, [pose.x, pose.z, pose.yaw, pose.pitch, pose.eyeCm]);
+
+  // гироскоп
+  useEffect(() => {
+    let got = false;
+    const onOrient = (e: DeviceOrientationEvent) => {
+      if (e.alpha === null || e.beta === null || e.gamma === null) return;
+      const q = deviceQuaternion(e.alpha, e.beta, e.gamma, screenAngle(), new THREE.Quaternion());
+      lastDeviceQ.current = q;
+      const cur = camQuat.current!;
+      if (!gyroBase.current) {
+        gyroBase.current = { refQ: q.clone(), camQ: cur.clone() };
+      } else {
+        const delta = q.clone().multiply(gyroBase.current.refQ.clone().invert());
+        cur.copy(delta.multiply(gyroBase.current.camQ));
+      }
+      if (!got) {
+        got = true;
+        onGyro?.('active');
+      }
+    };
+    window.addEventListener('deviceorientation', onOrient);
+    const timer = window.setTimeout(() => {
+      if (!got) onGyro?.('unavailable');
+    }, 1800);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('deviceorientation', onOrient);
+    };
+  }, [onGyro]);
+
+  // кнопка «Центрировать»
+  useEffect(() => {
+    if (!recenterRef) return;
+    recenterRef.current = () => {
+      const q = lastDeviceQ.current;
+      if (q) gyroBase.current = { refQ: q.clone(), camQ: camQuat.current!.clone() };
+      else camQuat.current!.setFromEuler(new THREE.Euler(pose.pitch, pose.yaw, 0, 'YXZ'));
+    };
+    return () => {
+      recenterRef.current = null;
+    };
+  }, [recenterRef, pose.pitch, pose.yaw]);
+
+  // свайп/мышь: тянем картинку за собой (свайп влево — смотрим вправо)
+  useEffect(() => {
+    const el = gl.domElement;
+    const prevTouch = el.style.touchAction;
+    el.style.touchAction = 'none';
+    let id = -1;
+    let x0 = 0;
+    let y0 = 0;
+    const onDown = (e: PointerEvent) => {
+      if (id !== -1) return;
+      id = e.pointerId;
+      x0 = e.clientX;
+      y0 = e.clientY;
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        /* не критично */
+      }
+    };
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== id) return;
+      const dx = e.clientX - x0;
+      const dy = e.clientY - y0;
+      x0 = e.clientX;
+      y0 = e.clientY;
+      if (dx === 0 && dy === 0) return;
+      const k = THREE.MathUtils.degToRad(fovH) / Math.max(200, el.clientWidth);
+      const qY = new THREE.Quaternion().setFromAxisAngle(_devY, dx * k);
+      const qX = new THREE.Quaternion().setFromAxisAngle(_devX, dy * k);
+      const cur = camQuat.current!;
+      cur.multiply(qX).premultiply(qY);
+      if (lastDeviceQ.current) gyroBase.current = { refQ: lastDeviceQ.current.clone(), camQ: cur.clone() };
+    };
+    const onUp = (e: PointerEvent) => {
+      if (e.pointerId === id) id = -1;
+    };
+    el.addEventListener('pointerdown', onDown);
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+    return () => {
+      el.style.touchAction = prevTouch;
+      el.removeEventListener('pointerdown', onDown);
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+    };
+  }, [gl, fovH]);
+
+  useFrame((state) => {
+    const cam = state.camera as THREE.PerspectiveCamera;
+    cam.position.set(pose.x * S, pose.eyeCm * S, pose.z * S);
+    cam.quaternion.copy(camQuat.current!);
+    const aspect = Math.max(0.3, state.size.width / Math.max(1, state.size.height));
+    const vFov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(fovH) / 2) / aspect));
+    if (Math.abs(cam.fov - vFov) > 0.01) {
+      cam.fov = vFov;
+      cam.updateProjectionMatrix();
+    }
+  });
+
+  return null;
+}
+
 // ---------- сцена ----------
 
 const WALLS: WallId[] = ['north', 'south', 'west', 'east'];
@@ -439,37 +626,48 @@ const WALL_COLOR = '#e8e1d5';
 const FRAME_COLOR = '#b98d62';
 const WINDOW_FRAME = '#f7f4ee';
 
-function SceneContent({
+export function SceneContent({
   analysis,
   walk,
   heightCm,
   fovH,
   onExitWalk,
+  panorama,
+  walkPoseRef,
+  onGyro,
+  recenterRef,
 }: {
   analysis: Analysis;
   walk: boolean;
   heightCm: number;
   fovH: number;
-  onExitWalk: () => void;
+  onExitWalk?: () => void;
+  panorama?: PanoramaPose | null;
+  walkPoseRef?: MutableRefObject<WalkPose | null>;
+  onGyro?: (state: 'active' | 'unavailable') => void;
+  recenterRef?: MutableRefObject<(() => void) | null>;
 }) {
   const room = usePlanner((s) => s.room);
   const objects = usePlanner((s) => s.objects);
   const openings = usePlanner((s) => s.openings);
   const outlets = usePlanner((s) => s.outlets);
   const selection = usePlanner((s) => s.selection);
+  const ownWalkPose = useRef<WalkPose | null>(null);
+  const poseRef = walkPoseRef ?? ownWalkPose;
 
+  // изнутри (прогулка или панорама) все стены на месте; в обзоре стену прячем, если камера снаружи
+  const inside = walk || Boolean(panorama);
   const W = room.width * S;
   const D = room.depth * S;
   const H = room.height * S;
   const wallRefs = useRef<Record<WallId, THREE.Group | null>>({ north: null, south: null, west: null, east: null });
 
-  // «отрезаем» стены, оказавшиеся между камерой и комнатой; в прогулке изнутри все стены на месте
   useFrame(({ camera }) => {
     const set = (id: WallId, visible: boolean) => {
       const g = wallRefs.current[id];
       if (g) g.visible = visible;
     };
-    if (walk) {
+    if (inside) {
       set('north', true);
       set('south', true);
       set('west', true);
@@ -532,8 +730,8 @@ function SceneContent({
     <>
       <color attach="background" args={['#eef1f4']} />
       <hemisphereLight args={['#ffffff', '#c7bcaa', 0.95]} />
-      {/* в прогулке изнутри подмешиваем мягкий свет, чтобы стены не уходили в тень */}
-      {walk && <ambientLight intensity={0.62} color="#fff6ec" />}
+      {/* в прогулке и панораме изнутри подмешиваем мягкий свет, чтобы стены не уходили в тень */}
+      {inside && <ambientLight intensity={0.62} color="#fff6ec" />}
       <directionalLight
         castShadow
         position={[W / 2 - 2.5, 7.5, D / 2 + 4]}
@@ -550,8 +748,8 @@ function SceneContent({
         shadow-bias={-0.0004}
       />
 
-      {/* потолок — только в прогулке, чтобы сверху не закрывал комнату */}
-      {walk && (
+      {/* потолок — только изнутри (прогулка, панорама), чтобы сверху не закрывал комнату */}
+      {inside && (
         <mesh position={[W / 2, H, D / 2]} rotation={[Math.PI / 2, 0, 0]}>
           <planeGeometry args={[W + T * 2, D + T * 2]} />
           <meshStandardMaterial color="#f3efe8" roughness={0.95} side={THREE.DoubleSide} />
@@ -744,8 +942,10 @@ function SceneContent({
         return <Line key={`cord-${o.id}`} points={pts} color={cord.ok ? '#16a34a' : '#dc2626'} lineWidth={2.2} />;
       })}
 
-      {walk ? (
-        <WalkControls heightCm={heightCm} fovH={fovH} onExit={onExitWalk} />
+      {panorama ? (
+        <PanoramaControls pose={panorama} fovH={fovH} onGyro={onGyro} recenterRef={recenterRef} />
+      ) : walk ? (
+        <WalkControls poseRef={poseRef} heightCm={heightCm} fovH={fovH} onExit={onExitWalk ?? (() => undefined)} />
       ) : (
         <>
           <OrbitControls
@@ -778,7 +978,75 @@ export function Scene3D({
   const H = room.height * S;
   const [heightCm, setHeightCm] = useState(170);
   const [fovH, setFovH] = useState(WALK_FOV_DEFAULT);
+  const viewpoints = usePlanner((s) => s.viewpoints);
+  const addViewpoint = usePlanner((s) => s.addViewpoint);
+  const updateViewpoint = usePlanner((s) => s.updateViewpoint);
+  const removeViewpoint = usePlanner((s) => s.removeViewpoint);
+  const walkPoseRef = useRef<WalkPose | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [jumpFlash, setJumpFlash] = useState(false);
+  const flashTimer = useRef<number | null>(null);
   const exitWalk = useCallback(() => onWalkChange(false), [onWalkChange]);
+
+  useEffect(
+    () => () => {
+      if (flashTimer.current) window.clearTimeout(flashTimer.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!walking) setEditingId(null);
+  }, [walking]);
+
+  const enterWalk = () => {
+    walkPoseRef.current = null;
+    onWalkChange(true);
+  };
+
+  // сохранить текущее место и направление взгляда как точку обзора
+  const savePoint = () => {
+    const p = walkPoseRef.current;
+    if (!p) return;
+    const views = usePlanner.getState().viewpoints;
+    const taken = new Set(views.map((v) => v.name));
+    let n = views.length + 1;
+    while (taken.has(`Точка ${n}`)) n++;
+    const id = uid('vp');
+    const name = `Точка ${n}`;
+    addViewpoint({
+      id,
+      name,
+      x: Math.round(p.x),
+      z: Math.round(p.z),
+      yaw: Number(p.yaw.toFixed(4)),
+      pitch: Number(p.pitch.toFixed(4)),
+      eyeCm: Math.max(80, heightCm - EYE_OFFSET),
+    });
+    // сразу даём переименовать, не сходя с места
+    setEditingId(id);
+    setEditName(name);
+  };
+
+  const goToViewpoint = (v: Viewpoint) => {
+    walkPoseRef.current = { x: v.x, z: v.z, yaw: v.yaw, pitch: v.pitch };
+    setHeightCm(clamp(Math.round(v.eyeCm + EYE_OFFSET), 140, 210));
+    setJumpFlash(true);
+    if (flashTimer.current) window.clearTimeout(flashTimer.current);
+    flashTimer.current = window.setTimeout(() => setJumpFlash(false), 200);
+  };
+
+  const startEdit = (v: Viewpoint) => {
+    setEditingId(v.id);
+    setEditName(v.name);
+  };
+
+  const commitEdit = (id: string) => {
+    if (editingId !== id) return;
+    updateViewpoint(id, { name: editName });
+    setEditingId(null);
+  };
 
   // начальные параметры камеры фиксируем один раз, дальше камерой управляет CameraRig / OrbitControls
   const cameraProps = useMemo(() => {
@@ -806,72 +1074,152 @@ export function Scene3D({
         }}
         onPointerMissed={() => undefined}
       >
-        <SceneContent analysis={analysis} walk={walking} heightCm={heightCm} fovH={fovH} onExitWalk={exitWalk} />
+        <SceneContent
+          analysis={analysis}
+          walk={walking}
+          heightCm={heightCm}
+          fovH={fovH}
+          onExitWalk={exitWalk}
+          walkPoseRef={walkPoseRef}
+        />
       </Canvas>
 
+      <div className={`walk-flash ${jumpFlash ? 'on' : ''}`} aria-hidden />
+
       {walking ? (
-        <div className="walk-bar">
-          <span className="walk-title">Прогулка по комнате</span>
-          <span className="walk-height">
-            <span className="walk-height-label">Рост</span>
-            <span className="walk-height-num">
-              <NumInput
-                value={heightCm}
-                onChange={(v) => {
-                  if (v !== null) setHeightCm(clamp(Math.round(v), 140, 210));
-                }}
-                min={140}
-                max={210}
-                suffix="см"
-                title="Ваш рост, см (от 140 до 210)"
-              />
+        <div className="walk-top">
+          <div className="walk-bar">
+            <span className="walk-title">Прогулка по комнате</span>
+            <span className="walk-height">
+              <span className="walk-height-label">Рост</span>
+              <span className="walk-height-num">
+                <NumInput
+                  value={heightCm}
+                  onChange={(v) => {
+                    if (v !== null) setHeightCm(clamp(Math.round(v), 140, 210));
+                  }}
+                  min={140}
+                  max={210}
+                  suffix="см"
+                  title="Ваш рост, см (от 140 до 210)"
+                />
+              </span>
+              <span className="walk-height-slider">
+                <RangeSlider
+                  value={heightCm}
+                  min={140}
+                  max={210}
+                  step={1}
+                  onChange={(v) => setHeightCm(clamp(Math.round(v), 140, 210))}
+                  title="Ваш рост, см"
+                />
+              </span>
             </span>
-            <span className="walk-height-slider">
-              <RangeSlider
-                value={heightCm}
-                min={140}
-                max={210}
-                step={1}
-                onChange={(v) => setHeightCm(clamp(Math.round(v), 140, 210))}
-                title="Ваш рост, см"
-              />
+            <span className="walk-eye">глаза на {Math.max(80, heightCm - 10)} см</span>
+            <span
+              className="walk-fov"
+              title="Горизонтальный угол обзора. 50–60° — как в жизни на обычном мониторе (без растянутых краёв), 80–100° — шире, как в играх"
+            >
+              <span className="walk-height-label">Обзор</span>
+              <span className="walk-fov-num">
+                <NumInput
+                  value={fovH}
+                  onChange={(v) => {
+                    if (v !== null) setFovH(clamp(Math.round(v), WALK_FOV_MIN, WALK_FOV_MAX));
+                  }}
+                  min={WALK_FOV_MIN}
+                  max={WALK_FOV_MAX}
+                  suffix="°"
+                  title="Горизонтальный угол обзора, градусы"
+                />
+              </span>
+              <span className="walk-fov-slider">
+                <RangeSlider
+                  value={fovH}
+                  min={WALK_FOV_MIN}
+                  max={WALK_FOV_MAX}
+                  step={1}
+                  onChange={(v) => setFovH(clamp(Math.round(v), WALK_FOV_MIN, WALK_FOV_MAX))}
+                  title="Горизонтальный угол обзора, градусы"
+                />
+              </span>
             </span>
-          </span>
-          <span className="walk-eye">глаза на {Math.max(80, heightCm - 10)} см</span>
-          <span className="walk-fov" title="Горизонтальный угол обзора. 50–60° — как в жизни на обычном мониторе (без растянутых краёв), 80–100° — шире, как в играх">
-            <span className="walk-height-label">Обзор</span>
-            <span className="walk-fov-num">
-              <NumInput
-                value={fovH}
-                onChange={(v) => {
-                  if (v !== null) setFovH(clamp(Math.round(v), WALK_FOV_MIN, WALK_FOV_MAX));
-                }}
-                min={WALK_FOV_MIN}
-                max={WALK_FOV_MAX}
-                suffix="°"
-                title="Горизонтальный угол обзора, градусы"
-              />
+            <span className="walk-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={savePoint}
+                title="Сохранить текущее место и направление взгляда как точку обзора (для телефона и быстрых переходов)"
+              >
+                ＋ Точка
+              </button>
+              <button type="button" className="btn btn-sm" onClick={exitWalk} title="Вернуться к обзору комнаты (Esc)">
+                Выйти
+              </button>
             </span>
-            <span className="walk-fov-slider">
-              <RangeSlider
-                value={fovH}
-                min={WALK_FOV_MIN}
-                max={WALK_FOV_MAX}
-                step={1}
-                onChange={(v) => setFovH(clamp(Math.round(v), WALK_FOV_MIN, WALK_FOV_MAX))}
-                title="Горизонтальный угол обзора, градусы"
-              />
-            </span>
-          </span>
-          <button type="button" className="btn btn-sm" onClick={exitWalk} title="Вернуться к обзору комнаты (Esc)">
-            Выйти
-          </button>
+          </div>
+
+          {viewpoints.length > 0 && (
+            <div className="walk-points" role="group" aria-label="Точки обзора">
+              <span className="walk-points-label">Точки обзора:</span>
+              {viewpoints.map((v) =>
+                editingId === v.id ? (
+                  <span className="vp-chip editing" key={v.id}>
+                    <input
+                      className="vp-input"
+                      autoFocus
+                      value={editName}
+                      maxLength={40}
+                      aria-label="Название точки обзора"
+                      onChange={(e) => setEditName(e.target.value)}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onBlur={() => commitEdit(v.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitEdit(v.id);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEditingId(null);
+                        }
+                      }}
+                    />
+                  </span>
+                ) : (
+                  <span className="vp-chip" key={v.id}>
+                    <button
+                      type="button"
+                      className="vp-go"
+                      onClick={() => goToViewpoint(v)}
+                      title={`Перейти к точке «${v.name}» (${Math.round(v.x)}; ${Math.round(v.z)} см)`}
+                    >
+                      <span className="vp-pin" aria-hidden />
+                      {v.name}
+                    </button>
+                    <button type="button" className="vp-icon" onClick={() => startEdit(v)} title="Переименовать" aria-label={`Переименовать «${v.name}»`}>
+                      ✎
+                    </button>
+                    <button
+                      type="button"
+                      className="vp-icon vp-del"
+                      onClick={() => removeViewpoint(v.id)}
+                      title="Удалить точку"
+                      aria-label={`Удалить «${v.name}»`}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ),
+              )}
+            </div>
+          )}
         </div>
       ) : (
         <button
           type="button"
           className="btn btn-sm btn-primary walk-enter"
-          onClick={() => onWalkChange(true)}
+          onClick={enterWalk}
           title="Встать у двери и осмотреть комнату от первого лица"
         >
           Войти в комнату
@@ -880,7 +1228,7 @@ export function Scene3D({
 
       <div className="scene-hint">
         {walking
-          ? 'W A S D — идти · зажмите мышь и ведите — осмотреться · ← → — повернуться · Shift — быстрее · Esc — выйти'
+          ? 'W A S D — идти · мышь — осмотреться · ← → — повернуться · Shift — быстрее · «＋ Точка» — сохранить место · Esc — выйти'
           : 'Вращение — левая кнопка мыши, приближение — колесо, сдвиг — правая кнопка'}
       </div>
     </div>

@@ -1,17 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePlanner } from './store';
 import { analyze } from './analysis';
+import { decodePlan, readPlanCode } from './share';
 import { TopBar } from './components/TopBar';
 import { LeftPanel } from './components/LeftPanel';
 import { RightPanel } from './components/RightPanel';
 import { Plan2D } from './components/Plan2D';
 import { Scene3D } from './components/Scene3D';
+import { MobileViewer } from './components/MobileViewer';
 
 function isTypingTarget(t: EventTarget | null): boolean {
   const el = t as HTMLElement | null;
   if (!el) return false;
   const tag = el.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+}
+
+/** Телефон/планшет с сенсорным экраном получает облегчённый просмотр (3D-панорама); ?mobile=1 / ?mobile=0 — принудительно */
+function isPhoneViewer(): boolean {
+  const q = new URLSearchParams(window.location.search).get('mobile');
+  if (q === '1') return true;
+  if (q === '0') return false;
+  try {
+    return window.matchMedia('(pointer: coarse)').matches && Math.min(window.screen.width, window.screen.height) < 700;
+  } catch {
+    return false;
+  }
 }
 
 export default function App() {
@@ -24,6 +38,38 @@ export default function App() {
   const [viewMode, setViewMode] = useState<'split' | 'plan' | '3d'>('split');
   const [walking, setWalking] = useState(false);
   const prevMode = useRef<'split' | 'plan' | '3d'>('split');
+  const [phone] = useState(isPhoneViewer);
+  const [toast, setToast] = useState<string | null>(null);
+  const [importing, setImporting] = useState(() => Boolean(readPlanCode(window.location.hash)));
+
+  // план из ссылки «Поделиться» (#plan=…): загружаем один раз при открытии
+  useEffect(() => {
+    const code = readPlanCode(window.location.hash);
+    if (!code) return;
+    let alive = true;
+    (async () => {
+      const data = await decodePlan(code);
+      if (!alive) return;
+      setImporting(false);
+      if (!data) {
+        setToast('Не удалось прочитать план из ссылки — возможно, ссылка обрезана');
+        return;
+      }
+      usePlanner.getState().replaceAll(data);
+      // убираем код из адреса, чтобы будущие правки не перекрывались старой ссылкой при обновлении страницы
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      setToast(`План из ссылки загружен: объектов — ${data.objects.length}, точек обзора — ${data.viewpoints.length}`);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(t);
+  }, [toast]);
 
   // прогулка от первого лица всегда разворачивает 3D на весь экран; выход возвращает прежний режим
   const handleWalkChange = useCallback(
@@ -64,6 +110,16 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  if (phone) {
+    return (
+      <>
+        <MobileViewer analysis={analysis} />
+        {importing && <div className="mv-loading">Загружаю план…</div>}
+        {toast && <div className="toast">{toast}</div>}
+      </>
+    );
+  }
 
   return (
     <div className="app">
@@ -133,6 +189,7 @@ export default function App() {
         </main>
         <RightPanel analysis={analysis} />
       </div>
+      {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }

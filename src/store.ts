@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { Opening, Outlet, PlannerData, Room, RoomObject, Selection, WallId } from './types';
+import type { Opening, Outlet, PlannerData, Room, RoomObject, Selection, Viewpoint, WallId } from './types';
 import {
   DEFAULT_ROOM,
   clamp,
@@ -25,6 +25,9 @@ interface PlannerState extends PlannerData {
   addOutlet: (o: Outlet) => void;
   updateOutlet: (id: string, patch: Partial<Outlet>) => void;
   removeOutlet: (id: string) => void;
+  addViewpoint: (v: Viewpoint) => void;
+  updateViewpoint: (id: string, patch: Partial<Viewpoint>) => void;
+  removeViewpoint: (id: string) => void;
   select: (s: Selection) => void;
   removeSelected: () => void;
   replaceAll: (data: PlannerData) => void;
@@ -38,6 +41,7 @@ export const usePlanner = create<PlannerState>()(
       objects: [],
       openings: [],
       outlets: [],
+      viewpoints: [],
       selection: null,
 
       setRoom: (patch) =>
@@ -51,6 +55,11 @@ export const usePlanner = create<PlannerState>()(
             room,
             openings: s.openings.map((o) => fitOpening(o, room)),
             outlets: s.outlets.map((u) => fitOutlet(u, room)),
+            viewpoints: s.viewpoints.map((v) => ({
+              ...v,
+              x: clamp(v.x, 0, room.width),
+              z: clamp(v.z, 0, room.depth),
+            })),
           };
         }),
 
@@ -124,6 +133,20 @@ export const usePlanner = create<PlannerState>()(
           selection: s.selection?.kind === 'outlet' && s.selection.id === id ? null : s.selection,
         })),
 
+      addViewpoint: (v) => set((s) => ({ viewpoints: [...s.viewpoints, v] })),
+
+      updateViewpoint: (id, patch) =>
+        set((s) => ({
+          viewpoints: s.viewpoints.map((v) => {
+            if (v.id !== id) return v;
+            const next = { ...v, ...patch };
+            if (typeof next.name === 'string') next.name = next.name.trim().slice(0, 40) || v.name;
+            return next;
+          }),
+        })),
+
+      removeViewpoint: (id) => set((s) => ({ viewpoints: s.viewpoints.filter((v) => v.id !== id) })),
+
       select: (selection) => set({ selection }),
 
       removeSelected: () => {
@@ -141,12 +164,18 @@ export const usePlanner = create<PlannerState>()(
       },
 
       resetAll: () =>
-        set({ room: { ...DEFAULT_ROOM }, objects: [], openings: [], outlets: [], selection: null }),
+        set({ room: { ...DEFAULT_ROOM }, objects: [], openings: [], outlets: [], viewpoints: [], selection: null }),
     }),
     {
       name: 'room-planner-v1',
       version: 1,
-      partialize: (s) => ({ room: s.room, objects: s.objects, openings: s.openings, outlets: s.outlets }),
+      partialize: (s) => ({
+        room: s.room,
+        objects: s.objects,
+        openings: s.openings,
+        outlets: s.outlets,
+        viewpoints: s.viewpoints,
+      }),
       merge: (persisted, current) => {
         const norm = normalizeData((persisted ?? {}) as Partial<PlannerData>);
         return { ...current, ...norm };
@@ -157,7 +186,7 @@ export const usePlanner = create<PlannerState>()(
 
 export function getPlannerData(): PlannerData {
   const s = usePlanner.getState();
-  return { room: s.room, objects: s.objects, openings: s.openings, outlets: s.outlets };
+  return { room: s.room, objects: s.objects, openings: s.openings, outlets: s.outlets, viewpoints: s.viewpoints };
 }
 
 /** Пересчитывает offset/width проёма при смене стены или размеров */
