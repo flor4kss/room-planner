@@ -463,12 +463,26 @@ function WalkControls({
 const MAX_PITCH = Math.PI / 2 - 0.04;
 const _viewEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
+/** Поворот экрана от «родной» ориентации: 0 — портрет, 90/270 — ландшафт, 180 — вверх ногами */
+function screenAngleDeg(): number {
+  const so = typeof screen !== 'undefined' ? screen.orientation : null;
+  const a = so ? so.angle : 0;
+  return Number.isFinite(a) ? a : 0;
+}
+
 /**
  * Камера панорамы: стоит в точке обзора и смотрит в сохранённую сторону. Гироскоп читаем как
  * угловые скорости (devicemotion.rotationRate), а не углы alpha/beta/gamma: у «стоячего» телефона
  * beta ≈ 90° и углы попадают в гимбал-лок, из-за чего картинка ведёт себя непредсказуемо.
  * Держим только два угла — поворот вокруг вертикали (yaw) и наклон (pitch): так горизонт не
  * заваливается, а поворот телефона всегда идёт в ту же сторону, что и вид.
+ *
+ * Оси rotationRate в Chrome на Android не совпадают со спецификацией (w3c/deviceorientation#44):
+ * alpha — вокруг X (правая ось экрана), beta — вокруг Y (верхняя ось), gamma — вокруг Z (нормаль).
+ * Плюс оси повёрнуты вместе с экраном, поэтому скорость раскладываем по осям экрана:
+ *   yaw   = sin(θ)·alpha + cos(θ)·beta
+ *   pitch = cos(θ)·alpha − sin(θ)·beta
+ * где θ — screen.orientation.angle. Крен (gamma) не используем, чтобы горизонт оставался ровным.
  */
 function PanoramaControls({
   pose,
@@ -496,6 +510,7 @@ function PanoramaControls({
   // гироскоп: угловые скорости телефона в его собственных осях
   useEffect(() => {
     let got = false;
+    let angle = screenAngleDeg();
     const onMotion = (e: DeviceMotionEvent) => {
       const rate = e.rotationRate;
       if (!rate) return;
@@ -506,13 +521,22 @@ function PanoramaControls({
       const now = performance.now();
       const prev = lastMotion.current;
       lastMotion.current = now;
+      // экран повернули — оси сместились, отсчёт начинаем заново
+      const nextAngle = screenAngleDeg();
+      if (nextAngle !== angle) {
+        angle = nextAngle;
+        return;
+      }
       if (prev === null) return;
       const dt = clamp((now - prev) / 1000, 0, 0.1); // защита от скачков после сворачивания страницы
       if (dt <= 0) return;
-      // gamma — вращение вокруг верхней оси телефона (поворот влево/вправо),
-      // beta — вокруг правой оси (наклон вверх/вниз). alpha (крен) не нужен.
-      const yawRate = Number.isFinite(rate.gamma) ? (rate.gamma as number) : 0;
-      const pitchRate = Number.isFinite(rate.beta) ? (rate.beta as number) : 0;
+      const a = Number.isFinite(rate.alpha) ? (rate.alpha as number) : 0;
+      const b = Number.isFinite(rate.beta) ? (rate.beta as number) : 0;
+      const th = THREE.MathUtils.degToRad(angle);
+      const sin = Math.sin(th);
+      const cos = Math.cos(th);
+      const yawRate = sin * a + cos * b;
+      const pitchRate = cos * a - sin * b;
       view.current.yaw += THREE.MathUtils.degToRad(yawRate * dt);
       view.current.pitch = clamp(view.current.pitch + THREE.MathUtils.degToRad(pitchRate * dt), -MAX_PITCH, MAX_PITCH);
     };
