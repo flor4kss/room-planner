@@ -460,32 +460,15 @@ function WalkControls({
 
 // ---------- панорама на телефоне (гироскоп + свайп) ----------
 
-const _devEuler = new THREE.Euler();
-const _devZ = new THREE.Vector3(0, 0, 1);
-const _devX = new THREE.Vector3(1, 0, 0);
-const _devY = new THREE.Vector3(0, 1, 0);
-const _devQ1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2); // наклон −90° вокруг X: камера смотрит из «спины» телефона
-const _devQ0 = new THREE.Quaternion();
-
-/** Ориентация телефона из alpha/beta/gamma + угол поворота экрана -> кватернион камеры (Y — вверх) */
-function deviceQuaternion(alpha: number, beta: number, gamma: number, orientDeg: number, out: THREE.Quaternion): THREE.Quaternion {
-  const d = THREE.MathUtils.degToRad;
-  _devEuler.set(d(beta), d(alpha), -d(gamma), 'YXZ');
-  out.setFromEuler(_devEuler);
-  out.multiply(_devQ1);
-  out.multiply(_devQ0.setFromAxisAngle(_devZ, -d(orientDeg)));
-  return out;
-}
-
-function screenAngle(): number {
-  const a = typeof screen !== 'undefined' && screen.orientation ? screen.orientation.angle : 0;
-  return Number.isFinite(a) ? a : 0;
-}
+const MAX_PITCH = Math.PI / 2 - 0.04;
+const _viewEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
 /**
- * Камера панорамы: стоит в точке обзора, смотрит туда, куда повёрнут телефон (гироскоп),
- * плюс можно крутить пальцем/мышью (свайп). «Центрировать» привязывает текущее положение телефона
- * к текущему направлению взгляда (убирает уплывание гироскопа).
+ * Камера панорамы: стоит в точке обзора и смотрит в сохранённую сторону. Гироскоп читаем как
+ * угловые скорости (devicemotion.rotationRate), а не углы alpha/beta/gamma: у «стоячего» телефона
+ * beta ≈ 90° и углы попадают в гимбал-лок, из-за чего картинка ведёт себя непредсказуемо.
+ * Держим только два угла — поворот вокруг вертикали (yaw) и наклон (pitch): так горизонт не
+ * заваливается, а поворот телефона всегда идёт в ту же сторону, что и вид.
  */
 function PanoramaControls({
   pose,
@@ -500,60 +483,61 @@ function PanoramaControls({
 }) {
   const gl = useThree((s) => s.gl);
 
-  const camQuat = useRef<THREE.Quaternion | null>(null);
-  if (!camQuat.current) {
-    camQuat.current = new THREE.Quaternion().setFromEuler(new THREE.Euler(pose.pitch, pose.yaw, 0, 'YXZ'));
-  }
-  const lastDeviceQ = useRef<THREE.Quaternion | null>(null);
-  const gyroBase = useRef<{ refQ: THREE.Quaternion; camQ: THREE.Quaternion } | null>(null);
+  const view = useRef({ yaw: pose.yaw, pitch: pose.pitch });
+  const lastMotion = useRef<number | null>(null);
 
   // новая точка обзора — встаём в неё и смотрим в сохранённую сторону
   useEffect(() => {
-    camQuat.current!.setFromEuler(new THREE.Euler(pose.pitch, pose.yaw, 0, 'YXZ'));
-    gyroBase.current = null;
+    view.current.yaw = pose.yaw;
+    view.current.pitch = pose.pitch;
+    lastMotion.current = null;
   }, [pose.x, pose.z, pose.yaw, pose.pitch, pose.eyeCm]);
 
-  // гироскоп
+  // гироскоп: угловые скорости телефона в его собственных осях
   useEffect(() => {
     let got = false;
-    const onOrient = (e: DeviceOrientationEvent) => {
-      if (e.alpha === null || e.beta === null || e.gamma === null) return;
-      const q = deviceQuaternion(e.alpha, e.beta, e.gamma, screenAngle(), new THREE.Quaternion());
-      lastDeviceQ.current = q;
-      const cur = camQuat.current!;
-      if (!gyroBase.current) {
-        gyroBase.current = { refQ: q.clone(), camQ: cur.clone() };
-      } else {
-        const delta = q.clone().multiply(gyroBase.current.refQ.clone().invert());
-        cur.copy(delta.multiply(gyroBase.current.camQ));
-      }
+    const onMotion = (e: DeviceMotionEvent) => {
+      const rate = e.rotationRate;
+      if (!rate) return;
       if (!got) {
         got = true;
         onGyro?.('active');
       }
+      const now = performance.now();
+      const prev = lastMotion.current;
+      lastMotion.current = now;
+      if (prev === null) return;
+      const dt = clamp((now - prev) / 1000, 0, 0.1); // защита от скачков после сворачивания страницы
+      if (dt <= 0) return;
+      // gamma — вращение вокруг верхней оси телефона (поворот влево/вправо),
+      // beta — вокруг правой оси (наклон вверх/вниз). alpha (крен) не нужен.
+      const yawRate = Number.isFinite(rate.gamma) ? (rate.gamma as number) : 0;
+      const pitchRate = Number.isFinite(rate.beta) ? (rate.beta as number) : 0;
+      view.current.yaw += THREE.MathUtils.degToRad(yawRate * dt);
+      view.current.pitch = clamp(view.current.pitch + THREE.MathUtils.degToRad(pitchRate * dt), -MAX_PITCH, MAX_PITCH);
     };
-    window.addEventListener('deviceorientation', onOrient);
+    window.addEventListener('devicemotion', onMotion);
     const timer = window.setTimeout(() => {
       if (!got) onGyro?.('unavailable');
     }, 1800);
     return () => {
       window.clearTimeout(timer);
-      window.removeEventListener('deviceorientation', onOrient);
+      window.removeEventListener('devicemotion', onMotion);
     };
   }, [onGyro]);
 
-  // кнопка «Центрировать»
+  // «Центрировать»: вернуть вид к направлению, сохранённому в точке обзора
   useEffect(() => {
     if (!recenterRef) return;
     recenterRef.current = () => {
-      const q = lastDeviceQ.current;
-      if (q) gyroBase.current = { refQ: q.clone(), camQ: camQuat.current!.clone() };
-      else camQuat.current!.setFromEuler(new THREE.Euler(pose.pitch, pose.yaw, 0, 'YXZ'));
+      view.current.yaw = pose.yaw;
+      view.current.pitch = pose.pitch;
+      lastMotion.current = null;
     };
     return () => {
       recenterRef.current = null;
     };
-  }, [recenterRef, pose.pitch, pose.yaw]);
+  }, [recenterRef, pose.yaw, pose.pitch]);
 
   // свайп/мышь: тянем картинку за собой (свайп влево — смотрим вправо)
   useEffect(() => {
@@ -582,11 +566,8 @@ function PanoramaControls({
       y0 = e.clientY;
       if (dx === 0 && dy === 0) return;
       const k = THREE.MathUtils.degToRad(fovH) / Math.max(200, el.clientWidth);
-      const qY = new THREE.Quaternion().setFromAxisAngle(_devY, dx * k);
-      const qX = new THREE.Quaternion().setFromAxisAngle(_devX, dy * k);
-      const cur = camQuat.current!;
-      cur.multiply(qX).premultiply(qY);
-      if (lastDeviceQ.current) gyroBase.current = { refQ: lastDeviceQ.current.clone(), camQ: cur.clone() };
+      view.current.yaw += dx * k;
+      view.current.pitch = clamp(view.current.pitch + dy * k, -MAX_PITCH, MAX_PITCH);
     };
     const onUp = (e: PointerEvent) => {
       if (e.pointerId === id) id = -1;
@@ -607,7 +588,7 @@ function PanoramaControls({
   useFrame((state) => {
     const cam = state.camera as THREE.PerspectiveCamera;
     cam.position.set(pose.x * S, pose.eyeCm * S, pose.z * S);
-    cam.quaternion.copy(camQuat.current!);
+    cam.quaternion.setFromEuler(_viewEuler.set(view.current.pitch, view.current.yaw, 0, 'YXZ'));
     const aspect = Math.max(0.3, state.size.width / Math.max(1, state.size.height));
     const vFov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(fovH) / 2) / aspect));
     if (Math.abs(cam.fov - vFov) > 0.01) {

@@ -184,7 +184,7 @@ export function MobileViewer({ analysis }: { analysis: Analysis }) {
           type="button"
           className="mv-center"
           onClick={() => recenterRef.current?.()}
-          title={gyroState === 'active' ? 'Привязать текущее положение телефона к тому, что вы видите' : 'Вернуться к сохранённому направлению взгляда'}
+          title="Вернуть вид к направлению, сохранённому в точке"
         >
           Центрировать
         </button>
