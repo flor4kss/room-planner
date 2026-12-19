@@ -9,6 +9,7 @@ import type { Opening, Room, RoomObject, Viewpoint, WallId } from '../types';
 import { clamp, uid } from '../defaults';
 import { doorZoneInfo, outletPoint, powerPoint, wallFrame, wallPoint, zonePolygon, type Pt } from '../geometry';
 import { NumInput, RangeSlider } from './inputs';
+import { ObjectModel } from './ModelParts';
 
 const S = 0.01; // см -> м
 const T = 0.1; // толщина стен в 3D, м
@@ -120,16 +121,6 @@ function Block({
         opacity={opacity ?? 1}
       />
     </mesh>
-  );
-}
-
-function BoxOutline({ w, h, d, y, color, opacity }: { w: number; h: number; d: number; y: number; color: string; opacity: number }) {
-  const geometry = useMemo(() => new THREE.EdgesGeometry(new THREE.BoxGeometry(w + 0.014, h + 0.014, d + 0.014)), [w, h, d]);
-  useEffect(() => () => geometry.dispose(), [geometry]);
-  return (
-    <lineSegments geometry={geometry} position={[0, y, 0]}>
-      <lineBasicMaterial color={color} transparent opacity={opacity} />
-    </lineSegments>
   );
 }
 
@@ -298,11 +289,17 @@ function WalkControls({
   fovH,
   onExit,
   poseRef,
+  inputRef,
+  touchLook = false,
 }: {
   heightCm: number;
   fovH: number;
   onExit: () => void;
   poseRef: MutableRefObject<WalkPose | null>;
+  /** направление с виртуального джойстика: fwd — вперёд/назад, side — вправо/влево (от −1 до 1) */
+  inputRef?: MutableRefObject<{ fwd: number; side: number }>;
+  /** телефонный режим: свайп тянет картинку за пальцем (как в панораме), а не наоборот */
+  touchLook?: boolean;
 }) {
   const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
   const gl = useThree((s) => s.gl);
@@ -327,29 +324,41 @@ function WalkControls({
     poseRef.current = { ...findWalkStart(room, openings, objects), pitch: 0 };
   }
   const keysRef = useRef<Set<string>>(new Set());
-  const dragRef = useRef<{ x: number; y: number } | null>(null);
+  const dragRef = useRef<{ x: number; y: number; id: number } | null>(null);
 
-  // обзор мышью (FOV считается каждый кадр из горизонтального угла и пропорций окна)
+  // обзор мышью/свайпом (FOV считается каждый кадр из горизонтального угла и пропорций окна)
   useEffect(() => {
     const el = gl.domElement;
+    const prevTouchAction = el.style.touchAction;
+    if (touchLook) el.style.touchAction = 'none';
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
-      dragRef.current = { x: e.clientX, y: e.clientY };
+      if (touchLook && e.pointerType === 'touch') {
+        // не начинаем обзор, если палец попал по кнопке/джойстику поверх канваса
+        if (!(e.target instanceof HTMLCanvasElement)) return;
+      }
+      dragRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
       el.style.cursor = 'grabbing';
     };
     const onMove = (e: PointerEvent) => {
       const d = dragRef.current;
-      if (!d) return;
+      if (!d || d.id !== e.pointerId) return;
       const dx = e.clientX - d.x;
       const dy = e.clientY - d.y;
       d.x = e.clientX;
       d.y = e.clientY;
       const pose = poseRef.current!;
-      pose.yaw -= dx * 0.0042;
-      pose.pitch = clamp(pose.pitch - dy * 0.0032, -1.15, 1.15);
+      if (touchLook) {
+        const k = THREE.MathUtils.degToRad(fovH) / Math.max(200, el.clientWidth);
+        pose.yaw += dx * k;
+        pose.pitch = clamp(pose.pitch + dy * k, -1.15, 1.15);
+      } else {
+        pose.yaw -= dx * 0.0042;
+        pose.pitch = clamp(pose.pitch - dy * 0.0032, -1.15, 1.15);
+      }
     };
-    const onUp = () => {
-      if (!dragRef.current) return;
+    const onUp = (e: PointerEvent) => {
+      if (!dragRef.current || dragRef.current.id !== e.pointerId) return;
       dragRef.current = null;
       el.style.cursor = 'grab';
     };
@@ -359,13 +368,14 @@ function WalkControls({
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     return () => {
+      el.style.touchAction = prevTouchAction;
       el.style.cursor = '';
       el.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
-  }, [gl]);
+  }, [gl, touchLook, fovH]);
 
   // клавиши
   useEffect(() => {
@@ -416,10 +426,18 @@ function WalkControls({
 
     let fwd = (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0) - (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0);
     let side = (k.has('KeyD') ? 1 : 0) - (k.has('KeyA') ? 1 : 0);
+    // виртуальный джойстик (телефон)
+    const joy = inputRef?.current;
+    if (joy && (joy.fwd !== 0 || joy.side !== 0)) {
+      fwd += joy.fwd;
+      side += joy.side;
+    }
     if (fwd !== 0 || side !== 0) {
       const len = Math.hypot(fwd, side);
-      fwd /= len;
-      side /= len;
+      if (len > 1) {
+        fwd /= len;
+        side /= len;
+      }
       const speed = (k.has('ShiftLeft') || k.has('ShiftRight') ? 2.3 : 1.35) * 100; // см/с
       const sin = Math.sin(pose.yaw);
       const cos = Math.cos(pose.yaw);
@@ -501,11 +519,13 @@ function PanoramaControls({
   const lastMotion = useRef<number | null>(null);
 
   // новая точка обзора — встаём в неё и смотрим в сохранённую сторону
+  // (высота глаз может меняться отдельно — вид при этом не сбрасываем)
   useEffect(() => {
     view.current.yaw = pose.yaw;
     view.current.pitch = pose.pitch;
     lastMotion.current = null;
-  }, [pose.x, pose.z, pose.yaw, pose.pitch, pose.eyeCm]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pose.x, pose.z, pose.yaw, pose.pitch]);
 
   // гироскоп: угловые скорости телефона в его собственных осях
   useEffect(() => {
@@ -639,6 +659,8 @@ export function SceneContent({
   onExitWalk,
   panorama,
   walkPoseRef,
+  walkInputRef,
+  touchLook,
   onGyro,
   recenterRef,
 }: {
@@ -649,6 +671,8 @@ export function SceneContent({
   onExitWalk?: () => void;
   panorama?: PanoramaPose | null;
   walkPoseRef?: MutableRefObject<WalkPose | null>;
+  walkInputRef?: MutableRefObject<{ fwd: number; side: number }>;
+  touchLook?: boolean;
   onGyro?: (state: 'active' | 'unavailable') => void;
   recenterRef?: MutableRefObject<(() => void) | null>;
 }) {
@@ -905,22 +929,16 @@ export function SceneContent({
 
       {/* объекты */}
       {objects.map((o) => {
-        const w = o.width * S;
-        const d = o.depth * S;
         const h = o.height * S;
         const sel = selection?.kind === 'object' && selection.id === o.id;
         const status = analysis.objectStatus[o.id] ?? 'ok';
         const outline = sel ? '#2563eb' : status === 'error' ? '#dc2626' : status === 'warning' ? '#d97706' : '#1e293b';
         return (
           <group key={o.id} position={[o.x * S, 0, o.z * S]} rotation={[0, THREE.MathUtils.degToRad(o.rotation), 0]}>
-            <mesh position={[0, h / 2, 0]} castShadow receiveShadow>
-              <boxGeometry args={[w, h, d]} />
-              <meshStandardMaterial color={o.color} roughness={0.8} metalness={0.02} />
-            </mesh>
-            <BoxOutline w={w} h={h} d={d} y={h / 2} color={outline} opacity={sel || status !== 'ok' ? 0.95 : 0.35} />
+            <ObjectModel object={o} outline={outline} outlineOpacity={sel || status !== 'ok' ? 0.95 : 0.35} />
             {sel && (
               <mesh position={[0, h / 2, 0]}>
-                <boxGeometry args={[w + 0.035, h + 0.035, d + 0.035]} />
+                <boxGeometry args={[o.width * S + 0.035, h + 0.035, o.depth * S + 0.035]} />
                 <meshBasicMaterial color="#2563eb" transparent opacity={0.12} depthWrite={false} />
               </mesh>
             )}
@@ -950,7 +968,14 @@ export function SceneContent({
       {panorama ? (
         <PanoramaControls pose={panorama} fovH={fovH} onGyro={onGyro} recenterRef={recenterRef} />
       ) : walk ? (
-        <WalkControls poseRef={poseRef} heightCm={heightCm} fovH={fovH} onExit={onExitWalk ?? (() => undefined)} />
+        <WalkControls
+          poseRef={poseRef}
+          heightCm={heightCm}
+          fovH={fovH}
+          onExit={onExitWalk ?? (() => undefined)}
+          inputRef={walkInputRef}
+          touchLook={touchLook}
+        />
       ) : (
         <>
           <OrbitControls

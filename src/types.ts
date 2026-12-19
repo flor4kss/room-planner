@@ -25,9 +25,30 @@ export interface Room {
   height: number; // Y, см
 }
 
+/** Точка контура в локальных координатах объекта, см */
+export interface ModelPt {
+  x: number;
+  z: number;
+}
+
+/**
+ * Часть объёмной модели объекта: призма с многоугольным основанием.
+ * Контур задан в локальных координатах объекта (x — вправо, z — вперёд), низ/верх — см от пола.
+ */
+export interface ModelPart {
+  id: string;
+  color?: string;
+  /** нижняя граница, см от пола */
+  y0: number;
+  /** верхняя граница, см от пола */
+  y1: number;
+  points: ModelPt[];
+}
+
 export interface RoomObject {
   id: string;
   name: string;
+  /** Габариты (у объекта с частями — габаритный прямоугольник всех частей), см */
   width: number; // вдоль локальной X
   depth: number; // вдоль локальной Z (перед = +Z)
   height: number; // вдоль Y
@@ -39,6 +60,8 @@ export interface RoomObject {
   power: PowerSpec;
   /** Технологический зазор до стен и другой мебели, см (0 — не учитывать) */
   clearance: number;
+  /** Объёмная модель (кубики/контуры). Если не задана — объект рисуется одним параллелепипедом. */
+  parts?: ModelPart[];
 }
 
 export type DoorSwing = 'in-start' | 'in-end' | 'out-start' | 'out-end' | 'none';

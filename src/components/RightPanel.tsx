@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { usePlanner } from '../store';
 import type { Analysis } from '../analysis';
 import type { DoorSwing, Opening, Outlet, RoomObject, WallId } from '../types';
@@ -13,12 +14,19 @@ import {
   wallLength,
 } from '../defaults';
 import { Field, NumInput, ZoneFields } from './inputs';
+import { ModelEditor } from './ModelEditor';
 
 function ObjectProperties({ obj }: { obj: RoomObject }) {
   const room = usePlanner((s) => s.room);
   const update = usePlanner((s) => s.updateObject);
   const remove = usePlanner((s) => s.removeObject);
   const duplicate = usePlanner((s) => s.duplicateObject);
+  const [modelOpen, setModelOpen] = useState(false);
+
+  // при выборе другого объекта окно модели закрываем
+  useEffect(() => {
+    setModelOpen(false);
+  }, [obj.id]);
 
   return (
     <>
@@ -44,6 +52,23 @@ function ObjectProperties({ obj }: { obj: RoomObject }) {
           />
         </span>
       </Field>
+
+      <div className="subblock me-entry">
+        <div className="subblock-title">Объёмная модель</div>
+        <button
+          type="button"
+          className="btn btn-block btn-model-edit"
+          onClick={() => setModelOpen(true)}
+          title="Редактор формы: кубики и контуры, покраска частей, выдавливание и вдавливание"
+        >
+          ✎ Редактировать модель…
+        </button>
+        <div className="hint">
+          {obj.parts?.length
+            ? `Сейчас частей: ${obj.parts.length}. Соберите форму из кубиков и контуров, покрасьте части, выдавите или вдавите грани.`
+            : 'Кубики и контуры, как в Blockbench: соберите форму из частей, покрасьте и выдавите/вдавите грани.'}
+        </div>
+      </div>
 
       <div className="row-3">
         <Field label="Ширина, см">
@@ -162,7 +187,9 @@ function ObjectProperties({ obj }: { obj: RoomObject }) {
       <div className="hint">
         Комната: {fmtNum(room.width)} × {fmtNum(room.depth)} см. Объект можно свободно выносить за стены — программа
         подсветит это как проблему.
+        {obj.parts?.length ? ' Ширина, глубина и высота выше масштабируют всю модель целиком.' : ''}
       </div>
+      {modelOpen && <ModelEditor key={obj.id} objectId={obj.id} onClose={() => setModelOpen(false)} />}
     </>
   );
 }

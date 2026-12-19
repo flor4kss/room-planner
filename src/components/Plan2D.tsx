@@ -5,6 +5,7 @@ import type { Analysis } from '../analysis';
 import type { Opening, Outlet, RoomObject, WallId } from '../types';
 import { WALL_NAMES, WALL_SHORT, clamp, fmtNum, round1, wallLength } from '../defaults';
 import { doorZoneInfo, wallFrame, wallPoint, zonePolygon, type Pt } from '../geometry';
+import { objectParts } from '../model';
 
 interface View {
   x: number;
@@ -494,16 +495,34 @@ export function Plan2D({ analysis }: { analysis: Analysis }) {
                     vectorEffect="non-scaling-stroke"
                   />
                 )}
-                <rect
-                  x={-o.width / 2}
-                  y={-o.depth / 2}
-                  width={o.width}
-                  height={o.depth}
-                  fill={o.color}
-                  stroke={stroke}
-                  strokeWidth={sel ? 2.4 : 1.3}
-                  vectorEffect="non-scaling-stroke"
-                />
+                {o.parts?.length ? (
+                  <>
+                    {/* невидимый габаритный прямоугольник — чтобы объект можно было тащить и за пустые места внутри габаритов */}
+                    <rect x={-o.width / 2} y={-o.depth / 2} width={o.width} height={o.depth} fill="transparent" />
+                    {objectParts(o).map((p) => (
+                      <polygon
+                        key={p.id}
+                        points={p.points.map((pt) => `${pt.x},${pt.z}`).join(' ')}
+                        fill={p.color ?? o.color}
+                        stroke={stroke}
+                        strokeWidth={sel ? 2 : 1.1}
+                        strokeLinejoin="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ))}
+                  </>
+                ) : (
+                  <rect
+                    x={-o.width / 2}
+                    y={-o.depth / 2}
+                    width={o.width}
+                    height={o.depth}
+                    fill={o.color}
+                    stroke={stroke}
+                    strokeWidth={sel ? 2.4 : 1.3}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
                 {/* метка переда */}
                 <polygon
                   points={`${-tw},${o.depth / 2} ${tw},${o.depth / 2} 0,${o.depth / 2 - tw * 1.5}`}

@@ -71,6 +71,20 @@ export const usePlanner = create<PlannerState>()(
             if (o.id !== id) return o;
             const next = { ...o, ...patch };
             if (patch.rotation !== undefined) next.rotation = normAngle(next.rotation);
+            // у объекта с объёмной моделью размеры масштабируют все части (если части не заданы этим же патчем)
+            if (o.parts?.length && !('parts' in patch) && (patch.width !== undefined || patch.depth !== undefined || patch.height !== undefined)) {
+              const sx = patch.width !== undefined && o.width > 0 ? next.width / o.width : 1;
+              const sz = patch.depth !== undefined && o.depth > 0 ? next.depth / o.depth : 1;
+              const sy = patch.height !== undefined && o.height > 0 ? next.height / o.height : 1;
+              if (sx !== 1 || sz !== 1 || sy !== 1) {
+                next.parts = o.parts.map((p) => ({
+                  ...p,
+                  y0: round1(p.y0 * sy),
+                  y1: round1(p.y1 * sy),
+                  points: p.points.map((pt) => ({ x: round1(pt.x * sx), z: round1(pt.z * sz) })),
+                }));
+              }
+            }
             return next;
           }),
         })),
@@ -93,6 +107,7 @@ export const usePlanner = create<PlannerState>()(
           z: clamp(src.z + 25, 0, s.room.depth),
           zone: { ...src.zone },
           power: { ...src.power },
+          parts: src.parts?.map((p) => ({ ...p, points: p.points.map((pt) => ({ ...pt })) })),
         };
         set({ objects: [...s.objects, copy], selection: { kind: 'object', id: copy.id } });
       },

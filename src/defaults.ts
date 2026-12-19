@@ -1,4 +1,5 @@
 import type { DoorSwing, Opening, Outlet, Room, RoomObject, Viewpoint, WallId, ZoneSpec } from './types';
+import { normalizeModel, parseParts } from './model';
 
 export const WALL_THICKNESS = 10; // см, для отрисовки
 export const DEFAULT_ROOM: Room = { width: 400, depth: 350, height: 270 };
@@ -214,30 +215,34 @@ export function normalizeData(data: {
   };
   const objects: RoomObject[] = (Array.isArray(data.objects) ? data.objects : [])
     .filter((o) => o && typeof o.id === 'string')
-    .map((o) => ({
-      id: o.id as string,
-      name: typeof o.name === 'string' && o.name.trim() ? o.name : 'Объект',
-      width: clamp(numOr(o.width, 60), 1, 5000),
-      depth: clamp(numOr(o.depth, 60), 1, 5000),
-      height: clamp(numOr(o.height, 85), 1, 5000),
-      x: numOr(o.x, 0),
-      z: numOr(o.z, 0),
-      rotation: normAngle(numOr(o.rotation, 0)),
-      color: typeof o.color === 'string' ? o.color : OBJECT_COLORS[0],
-      zone: {
-        kind: o.zone?.kind === 'swing' || o.zone?.kind === 'pullout' || o.zone?.kind === 'approach' ? o.zone.kind : 'none',
-        hinge: o.zone?.hinge === 'right' ? 'right' : 'left',
-        leafWidth:
-          o.zone?.leafWidth === null || o.zone?.leafWidth === undefined ? null : clamp(numOr(o.zone.leafWidth, 60), 1, 5000),
-        angle: clamp(numOr(o.zone?.angle, 90), 1, 180),
-        depth: clamp(numOr(o.zone?.depth, 50), 1, 1000),
-      },
-      power: {
-        needsOutlet: Boolean(o.power?.needsOutlet),
-        cordLength: clamp(numOr(o.power?.cordLength, 150), 5, 5000),
-      },
-      clearance: clamp(numOr(o.clearance, 0), 0, 500),
-    }));
+    .map((o) => {
+      const parts = parseParts(o.parts);
+      const base: RoomObject = {
+        id: o.id as string,
+        name: typeof o.name === 'string' && o.name.trim() ? o.name : 'Объект',
+        width: clamp(numOr(o.width, 60), 1, 5000),
+        depth: clamp(numOr(o.depth, 60), 1, 5000),
+        height: clamp(numOr(o.height, 85), 1, 5000),
+        x: numOr(o.x, 0),
+        z: numOr(o.z, 0),
+        rotation: normAngle(numOr(o.rotation, 0)),
+        color: typeof o.color === 'string' ? o.color : OBJECT_COLORS[0],
+        zone: {
+          kind: o.zone?.kind === 'swing' || o.zone?.kind === 'pullout' || o.zone?.kind === 'approach' ? o.zone.kind : 'none',
+          hinge: o.zone?.hinge === 'right' ? 'right' : 'left',
+          leafWidth:
+            o.zone?.leafWidth === null || o.zone?.leafWidth === undefined ? null : clamp(numOr(o.zone.leafWidth, 60), 1, 5000),
+          angle: clamp(numOr(o.zone?.angle, 90), 1, 180),
+          depth: clamp(numOr(o.zone?.depth, 50), 1, 1000),
+        },
+        power: {
+          needsOutlet: Boolean(o.power?.needsOutlet),
+          cordLength: clamp(numOr(o.power?.cordLength, 150), 5, 5000),
+        },
+        clearance: clamp(numOr(o.clearance, 0), 0, 500),
+      };
+      return parts ? normalizeModel({ ...base, parts }) : base;
+    });
   const openings: Opening[] = (Array.isArray(data.openings) ? data.openings : [])
     .filter((o) => o && typeof o.id === 'string' && (o.kind === 'door' || o.kind === 'window'))
     .map((o) => {
