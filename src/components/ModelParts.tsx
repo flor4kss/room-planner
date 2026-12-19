@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from 'react';
 import * as THREE from 'three';
+import type { ThreeEvent } from '@react-three/fiber';
 import type { ModelPart, RoomObject } from '../types';
 import { objectParts } from '../model';
 
@@ -30,6 +31,9 @@ export function ModelPartMesh({
   outlineOpacity = 0.4,
   castShadow = true,
   selected = false,
+  onPointerDown,
+  onPointerOver,
+  onPointerOut,
 }: {
   part: ModelPart;
   /** цвет объекта — используется, если у части свой цвет не задан */
@@ -38,6 +42,9 @@ export function ModelPartMesh({
   outlineOpacity?: number;
   castShadow?: boolean;
   selected?: boolean;
+  onPointerDown?: (e: ThreeEvent<PointerEvent>) => void;
+  onPointerOver?: (e: ThreeEvent<PointerEvent>) => void;
+  onPointerOut?: (e: ThreeEvent<PointerEvent>) => void;
 }) {
   const geo = useMemo(() => makePrismGeometry(part), [part]);
   const edges = useMemo(() => new THREE.EdgesGeometry(geo), [geo]);
@@ -45,7 +52,14 @@ export function ModelPartMesh({
   useEffect(() => () => edges.dispose(), [edges]);
   return (
     <group position={[0, part.y0 * S, 0]}>
-      <mesh geometry={geo} castShadow={castShadow} receiveShadow>
+      <mesh
+        geometry={geo}
+        castShadow={castShadow}
+        receiveShadow
+        onPointerDown={onPointerDown}
+        onPointerOver={onPointerOver}
+        onPointerOut={onPointerOut}
+      >
         <meshStandardMaterial
           color={part.color ?? color}
           roughness={0.8}
@@ -69,11 +83,15 @@ export function ObjectModel({
   outline,
   outlineOpacity,
   highlightId,
+  onPartDown,
+  onPartHover,
 }: {
   object: RoomObject;
   outline?: string;
   outlineOpacity?: number;
   highlightId?: string;
+  onPartDown?: (id: string, e: ThreeEvent<PointerEvent>) => void;
+  onPartHover?: (id: string | null) => void;
 }) {
   const parts = objectParts(object);
   return (
@@ -88,6 +106,16 @@ export function ObjectModel({
             outline={hi ? '#2563eb' : outline}
             outlineOpacity={hi ? 0.95 : outlineOpacity}
             selected={hi}
+            onPointerDown={onPartDown ? (e) => onPartDown(p.id, e) : undefined}
+            onPointerOver={
+              onPartHover
+                ? (e) => {
+                    e.stopPropagation();
+                    onPartHover(p.id);
+                  }
+                : undefined
+            }
+            onPointerOut={onPartHover ? () => onPartHover(null) : undefined}
           />
         );
       })}
